@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Гомоку 15×15</title>
+<style>
+  :root { --bg:#1e1f26; --panel:#2a2b35; --wood:#e8c88f; --line:#8a6a3a; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; padding:0; background:var(--bg); color:#eee;
+    font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  .wrap { max-width: 520px; margin: 0 auto; padding: 10px 8px 24px; }
+  h1 { font-size: 1.15rem; margin: 4px 0 8px; text-align:center; }
+  #status { text-align:center; font-size: 1rem; min-height: 1.4em; margin-bottom: 8px; }
+  #status b { color:#ffd76a; }
+  #boardBox { position: relative; width: 100%; touch-action: manipulation; }
+  canvas { display:block; width:100%; border-radius: 8px; background: var(--wood);
+    box-shadow: 0 2px 10px rgba(0,0,0,.5); }
+  #overlay { display:none; flex-direction:column;
+    align-items:center; justify-content:center; background: var(--panel);
+    border-radius: 8px; text-align:center; padding: 12px; margin-top: 12px; }
+  #overlay.show { display:flex; }
+  #overlay .msg { font-size: 1.3rem; font-weight: 700; margin-bottom: 14px; }
+  .btn { border:0; border-radius: 10px; padding: 12px 20px; font-size: 1rem;
+    font-weight: 600; color:#fff; background:#4a6cf7; cursor:pointer;
+    min-height: 46px; }
+  .btn:active { transform: scale(.97); }
+  .btn.green { background:#2e9e5b; }
+  .btn.gray  { background:#555; }
+  #controls { display:flex; gap:10px; justify-content:center; margin-top: 12px; }
+  #copyNote { text-align:center; font-size:.85rem; color:#9fdc9f; min-height:1.2em; margin-top:8px; }
+  /* ---- итог игры ---- */
+  #resultPanel { margin-top: 14px; background:var(--panel); border-radius: 10px;
+    padding: 12px; display:none; }
+  #resultPanel.show { display:block; }
+  #resultPanel h2 { font-size: 1rem; margin: 0 0 8px; color:#ffd76a; }
+  #resultText { width:100%; min-height: 90px; border-radius: 8px; border:1px solid #444;
+    background:#1b1c22; color:#eee; padding: 8px; font-size: .85rem;
+    font-family: ui-monospace, Consolas, monospace; resize: vertical; }
+  #resultPanel .row { display:flex; gap:10px; margin-top: 10px; }
+  #resultPanel .row .btn { flex:1; padding: 10px 8px; font-size: .9rem; }
+  #resultText { user-select: text; -webkit-user-select: text; }
+  #resultBlock { margin-top: 14px; background:var(--panel); border-radius: 10px;
+    padding: 12px; display:none; }
+  #resultBlock.show { display:block; }
+  #resultBlock h2 { font-size: 1rem; margin: 0 0 8px; color:#ffd76a; }
+  #resultBlockText { width:100%; min-height: 90px; border-radius: 8px; border:1px solid #444;
+    background:#1b1c22; color:#eee; padding: 8px; font-size: .85rem;
+    font-family: ui-monospace, Consolas, monospace; resize: vertical;
+    user-select: text; -webkit-user-select: text; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Гомоку 15×15 — ты играешь за X</h1>
+  <div id="status">Твой ход (X)</div>
+  <div id="boardBox">
+    <canvas id="cv"></canvas>
+  </div>
+  <div id="overlay">
+    <div class="msg" id="resultMsg"></div>
+    <button class="btn green" id="shareBtn">Отправить результат</button>
+  </div>
+  <div id="controls">
+    <button class="btn" id="newBtn">Новая игра</button>
+  </div>
+  <div id="copyNote"></div>
+  <div id="resultBlock">
+    <h2>Результат для отправки</h2>
+    <textarea id="resultBlockText" readonly></textarea>
+    <div class="row" style="display:flex; gap:10px; margin-top:10px;">
+      <button class="btn green" id="copyResultBtn">Скопировать</button>
+    </div>
+    <div id="copyResultNote" style="text-align:center;font-size:.85rem;color:#9fdc9f;min-height:1.2em;margin-top:6px;"></div>
+    <div style="margin-top:10px;">
+      <label for="contactInput" style="font-size:.85rem;color:#aaa;">Контакт или username получателя (необязательно)</label>
+      <input id="contactInput" type="text" placeholder="@username или контакт" autocomplete="off"
+        style="width:100%;margin-top:4px;border-radius:8px;border:1px solid #444;background:#1b1c22;color:#eee;padding:10px;font-size:.9rem;">
+    </div>
+    <div id="contactLinkBox" style="display:none;margin-top:10px;text-align:center;">
+      <a id="contactLink" href="#" style="color:#7ea6ff;font-size:.95rem;word-break:break-all;"></a>
+    </div>
+  </div>
+  <div id="resultPanel">
+    <h2>Итог игры</h2>
+    <textarea id="resultText" readonly></textarea>
+    <div class="row">
+      <button class="btn green" id="sendBtn">Отправить итог</button>
+      <button class="btn gray" id="copyBtn">Скопировать</button>
+    </div>
+    <div id="sendNote" style="text-align:center;font-size:.85rem;color:#9fdc9f;min-height:1.2em;margin-top:8px;"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ============================== ЛОГИКА ============================== */
+const N = 15, EMPTY = 0, X = 1, O = 2;   // X = человек, O = компьютер
+const DIRS = [[0,1],[1,0],[1,1],[1,-1]];
+const inB = (r,c) => r>=0 && r<N && c>=0 && c<N;
+
+function winLine(b, r, c) {
+  const color = b[r][c];
+  for (const [dr,dc] of DIRS) {
+    const cells = [[r,c]];
+    let rr=r+dr, cc=c+dc;
+    while (inB(rr,cc) && b[rr][cc]===color) { cells.push([rr,cc]); rr+=dr; cc+=dc; }
+    rr=r-dr; cc=c-dc;
+    while (inB(rr,cc) && b[rr][cc]===color) { cells.push([rr,cc]); rr-=dr; cc-=dc; }
+    if (cells.length >= 5) return cells;
+  }
+  return null;
+}
+
+function scoreRun(count, opens) {
+  if (count >= 5) return 10000000;
+  if (count === 4) return opens===2 ? 1000000 : opens===1 ? 20000 : 0;
+  if (count === 3) return opens===2 ? 30000 : opens===1 ? 500 : 0;
+  if (count === 2) return opens===2 ? 1000 : opens===1 ? 100 : 0;
+  if (count === 1) return opens===2 ? 100 : opens===1 ? 10 : 0;
+  return 0;
+}
+
+function evaluate(b) {           // с точки зрения O (компьютер)
+  let total = 0;
+  for (let r=0; r<N; r++) for (let c=0; c<N; c++) {
+    const v = b[r][c];
+    if (v === EMPTY) continue;
+    for (const [dr,dc] of DIRS) {
+      const pr=r-dr, pc=c-dc;
+      if (inB(pr,pc) && b[pr][pc]===v) continue;   // не начало серии
+      let count=1, rr=r+dr, cc=c+dc;
+      while (inB(rr,cc) && b[rr][cc]===v) { count++; rr+=dr; cc+=dc; }
+      let opens=0;
+      if (inB(pr,pc) && b[pr][pc]===EMPTY) opens++;
+      if (inB(rr,cc) && b[rr][cc]===EMPTY) opens++;
+      const s = scoreRun(count, opens);
+      total += (v===O) ? s : -s*1.1;
+    }
+  }
+  return total;
+}
+
+function candidates(b) {
+  const seen = new Set();
+  for (let r=0; r<N; r++) for (let c=0; c<N; c++) {
+    if (b[r][c] !== EMPTY) {
+      for (let dr=-2; dr<=2; dr++) for (let dc=-2; dc<=2; dc++) {
+        const rr=r+dr, cc=c+dc;
+        if (inB(rr,cc) && b[rr][cc]===EMPTY) seen.add(rr*N+cc);
+      }
+    }
+  }
+  return [...seen];
+}
+
+function pointScore(b, r, c, color) {
+  let total = 0;
+  for (const [dr,dc] of DIRS) {
+    let count=1, opens=0;
+    let rr=r+dr, cc=c+dc;
+    while (inB(rr,cc) && b[rr][cc]===color) { count++; rr+=dr; cc+=dc; }
+    if (inB(rr,cc) && b[rr][cc]===EMPTY) opens++;
+    rr=r-dr; cc=c-dc;
+    while (inB(rr,cc) && b[rr][cc]===color) { count++; rr-=dr; cc-=dc; }
+    if (inB(rr,cc) && b[rr][cc]===EMPTY) opens++;
+    total += scoreRun(count, opens);
+  }
+  return total;
+}
+
+/* ---- минимакс с альфа-бета, итеративное углубление с лимитом времени ---- */
+const TIME_LIMIT = 900;          // мс на ход ИИ
+const MAX_DEPTH = 6;
+let deadline = 0, nodes = 0, aborted = false;
+
+function negamax(b, depth, alpha, beta, color) {
+  nodes++;
+  if (depth === 0) return evaluate(b);
+  if ((nodes & 1023) === 0 && performance.now() > deadline) {
+    aborted = true;
+    return evaluate(b);
+  }
+  const scored = [];
+  for (const p of candidates(b)) {
+    const r = (p/N)|0, c = p%N;
+    scored.push([pointScore(b,r,c,color) + pointScore(b,r,c,3-color), p]);
+  }
+  scored.sort((a,z)=>z[0]-a[0]);
+  let best = -Infinity;
+  const limit = Math.min(12, scored.length);
+  for (let i=0; i<limit; i++) {
+    const p = scored[i][1], r=(p/N)|0, c=p%N;
+    b[r][c] = color;
+    let val;
+    if (winLine(b,r,c)) val = 10000000 + depth*1000;
+    else val = -negamax(b, depth-1, -beta, -alpha, 3-color);
+    b[r][c] = EMPTY;
+    if (val > best) best = val;
+    if (best > alpha) alpha = best;
+    if (alpha >= beta || aborted) break;
+  }
+  return best;
+}
+
+function chooseMove(b, opts) {    // ход компьютера (O)
+  opts = opts || {};
+  const trace = !!opts.trace;
+  const cands = candidates(b);
+  if (cands.length === 0) return null;
+  // немедленная победа
+  for (const p of cands) {
+    const r=(p/N)|0, c=p%N;
+    b[r][c]=O; const w=winLine(b,r,c); b[r][c]=EMPTY;
+    if (w) return [r,c];
+  }
+  // немедленный блок
+  for (const p of cands) {
+    const r=(p/N)|0, c=p%N;
+    b[r][c]=X; const w=winLine(b,r,c); b[r][c]=EMPTY;
+    if (w) return [r,c];
+  }
+  const scored = [];
+  for (const p of cands) {
+    const r=(p/N)|0, c=p%N;
+    scored.push([pointScore(b,r,c,X)+pointScore(b,r,c,O), p]);
+  }
+  scored.sort((a,z)=>z[0]-a[0]);
+  const top = scored.slice(0, 14);
+  const label = (r,c) => String.fromCharCode(97+c) + (r+1);
+  deadline = performance.now() + TIME_LIMIT;
+  nodes = 0;
+  let bestMove = [ (top[0][1]/N)|0, top[0][1]%N ];
+  const log = [];
+  for (let d=2; d<=MAX_DEPTH; d+=2) {
+    aborted = false;
+    /* alpha — рабочий порог ТОЛЬКО внутри итерации.
+       Раньше она оставалась зауженной с прошлой глубины, и первое же движение
+       корня получало окно (-inf, -alpha_prev]: лучший ход прошлой итерации
+       отбивался fail-high, а его граница принималась за точную цену. */
+    let alpha = -Infinity;
+    let localBest = null, localVal = -Infinity;
+    for (const [,p] of top) {
+      const r=(p/N)|0, c=p%N;
+      b[r][c]=O;
+      let val;
+      if (winLine(b,r,c)) val = 10000000;
+      else val = -negamax(b, d-1, -Infinity, -alpha, X);
+      b[r][c]=EMPTY;
+      if (trace) log.push({d, r, c, val});
+      if (val > localVal) { localVal = val; localBest = [r,c]; }
+      if (!aborted && val > alpha) alpha = val;
+      if (aborted) break;
+    }
+    if (localBest && !aborted) bestMove = localBest;
+    else if (localBest && localVal > -Infinity && localVal < 9000000) bestMove = localBest;
+    if (trace) log.push({iter: d, best: bestMove.slice(), val: localVal, nodes});
+    if (aborted || performance.now() > deadline) break;
+  }
+  return trace ? {label, bestMove, log} : bestMove;
+}
+
+/* ============================== ИНТЕРФЕЙС ============================== */
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const statusEl = document.getElementById("status");
+const overlay = document.getElementById("overlay");
+const resultMsg = document.getElementById("resultMsg");
+const copyNote = document.getElementById("copyNote");
+
+let board, last, winCells, over, thinking, moveCount;
+
+function setupCanvas() {
+  const box = document.getElementById("boardBox");
+  const size = Math.min(box.clientWidth, 520);
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = size * dpr;
+  cv.height = size * dpr;
+  cv.style.height = size + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+
+function cellSize() { return cv.clientWidth / N; }
+
+function draw() {
+  const s = cellSize();
+  ctx.clearRect(0, 0, s*N, s*N);
+  // подсветка победной пятёрки
+  if (winCells) {
+    ctx.fillStyle = "rgba(255,215,80,.75)";
+    for (const [r,c] of winCells) ctx.fillRect(c*s, r*s, s, s);
+  }
+  // сетка
+  ctx.strokeStyle = "#8a6a3a";
+  ctx.lineWidth = 1;
+  for (let i=0; i<N; i++) {
+    ctx.beginPath(); ctx.moveTo(0, (i+.5)*s); ctx.lineTo(s*N, (i+.5)*s); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo((i+.5)*s, 0); ctx.lineTo((i+.5)*s, s*N); ctx.stroke();
+  }
+  // камни
+  for (let r=0; r<N; r++) for (let c=0; c<N; c++) {
+    if (board[r][c] === X) drawX(r,c,s);
+    else if (board[r][c] === O) drawO(r,c,s);
+  }
+  // подсветка последнего хода
+  if (last && !(winCells && winCells.some(([r,c])=>r===last[0]&&c===last[1]))) {
+    ctx.strokeStyle = "#d33";
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(last[1]*s+2, last[0]*s+2, s-4, s-4);
+  }
+}
+
+function drawX(r,c,s) {
+  const p = s*0.26;
+  ctx.strokeStyle = "#222"; ctx.lineWidth = Math.max(2, s*0.09); ctx.lineCap="round";
+  ctx.beginPath();
+  ctx.moveTo(c*s+p, r*s+p); ctx.lineTo((c+1)*s-p, (r+1)*s-p);
+  ctx.moveTo(c*s+p, (r+1)*s-p); ctx.lineTo((c+1)*s-p, r*s+p);
+  ctx.stroke();
+}
+function drawO(r,c,s) {
+  const p = s*0.22;
+  ctx.strokeStyle = "#222"; ctx.lineWidth = Math.max(2, s*0.09);
+  ctx.beginPath();
+  ctx.arc((c+.5)*s, (r+.5)*s, s/2-p, 0, Math.PI*2);
+  ctx.stroke();
+}
+
+function setStatus(html) { statusEl.innerHTML = html; }
+
+function place(r, c, color) {
+  board[r][c] = color;
+  last = [r,c];
+  moveCount++;
+  const w = winLine(board, r, c);
+  if (w) {
+    winCells = w;
+    over = true;
+    finish(color===X ? "Победил ты — X! 🎉" : "Победил компьютер — O");
+    draw();
+    return true;
+  }
+  if (moveCount === N*N) {
+    over = true;
+    finish("Ничья — поле заполнено");
+    draw();
+    return true;
+  }
+  draw();
+  return false;
+}
+
+function finish(msg) {
+  resultMsg.textContent = msg;
+  overlay.classList.add("show");
+  setStatus(msg);
+}
+
+function aiTurn() {
+  thinking = true;
+  setStatus("Компьютер думает…");
+  setTimeout(() => {
+    const mv = chooseMove(board);
+    thinking = false;
+    if (!mv) { over = true; finish("Ничья — поле заполнено"); draw(); return; }
+    place(mv[0], mv[1], O);
+    if (!over) setStatus("Твой ход (X)");
+  }, 30);
+}
+
+function newGame() {
+  board = Array.from({length:N}, ()=>new Array(N).fill(EMPTY));
+  last = null; winCells = null; over = false; thinking = false; moveCount = 0;
+  overlay.classList.remove("show");
+  copyNote.textContent = "";
+  document.getElementById("resultBlock").classList.remove("show");
+  setStatus("Твой ход (X)");
+  draw();
+}
+
+cv.addEventListener("click", (e) => {
+  if (over || thinking) return;
+  const rect = cv.getBoundingClientRect();
+  const s = rect.width / N;
+  const c = Math.floor((e.clientX - rect.left) / s);
+  const r = Math.floor((e.clientY - rect.top) / s);
+  if (!inB(r,c) || board[r][c] !== EMPTY) return;
+  if (place(r, c, X)) return;
+  aiTurn();
+});
+
+document.getElementById("newBtn").addEventListener("click", newGame);
+
+function getResultText() {
+  let winner = "Ничья";
+  if (resultMsg.textContent.includes("ты")) winner = "Крестики (X)";
+  else if (resultMsg.textContent.includes("компьютер")) winner = "Нолики (O)";
+  const date = new Date().toLocaleString("ru-RU");
+  return `Результат: Гомоку 15×15\nПобедитель: ${winner}\nХодов: ${moveCount}\nДата: ${date}`;
+}
+
+async function copyToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (err) {
+      // fallback
+    }
+  }
+  // fallback
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+    ta.remove();
+    return true;
+  } catch (err) {
+    ta.remove();
+    return false;
+  }
+}
+
+document.getElementById("shareBtn").addEventListener("click", async () => {
+  const text = getResultText();
+
+  // 1) системный выбор получателя, если браузер его поддерживает
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: "Результат: Гомоку 15×15", text });
+      return;
+    } catch (err) {
+      if (err && err.name === "AbortError") return;   // человек закрыл меню
+      // иначе — падаем в откат ниже
+    }
+  }
+
+  // 2) откат: готовый текст + «Скопировать» + поле для контакта
+  const resultBlock = document.getElementById("resultBlock");
+  const resultBlockText = document.getElementById("resultBlockText");
+  const copyNoteEl = document.getElementById("copyResultNote");
+  const contactInput = document.getElementById("contactInput");
+  const contactLinkBox = document.getElementById("contactLinkBox");
+  const contactLink = document.getElementById("contactLink");
+
+  resultBlockText.value = text;
+  resultBlock.classList.add("show");
+  copyNoteEl.textContent = "";
+
+  const updateLink = () => {
+    const v = contactInput.value.trim();
+    if (!v) { contactLinkBox.style.display = "none"; return; }
+    const clean = v.replace(/^@/, "");
+    const href = /^https?:\/\//i.test(v) ? v : "https://t.me/" + encodeURIComponent(clean);
+    contactLink.href = href;
+    contactLink.textContent = href;
+    contactLinkBox.style.display = "block";
+  };
+  contactInput.oninput = updateLink;
+  updateLink();
+
+  resultBlock.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+
+document.getElementById("copyResultBtn").addEventListener("click", async () => {
+  const text = document.getElementById("resultBlockText").value;
+  const ok = await copyToClipboard(text);
+  document.getElementById("copyResultNote").textContent =
+    ok ? "Скопировано!" : "Не удалось скопировать — скопируй вручную";
+});
+
+window.addEventListener("resize", setupCanvas);
+newGame();
+setupCanvas();
+
+/* экспорт для тестов */
+window.G = { get board(){return board;}, chooseMove, winLine, evaluate,
+             place, newGame, N, X, O, EMPTY, candidates };
+</script>
+</body>
+</html>
