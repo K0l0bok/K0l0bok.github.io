@@ -294,9 +294,10 @@ function draw() {
   // сетка
   ctx.strokeStyle = "#8a6a3a";
   ctx.lineWidth = 1;
-  for (let i=0; i<N; i++) {
-    ctx.beginPath(); ctx.moveTo(0, (i+.5)*s); ctx.lineTo(s*N, (i+.5)*s); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo((i+.5)*s, 0); ctx.lineTo((i+.5)*s, s*N); ctx.stroke();
+  for (let i=0; i<=N; i++) {
+    const p = i * s;
+    ctx.beginPath(); ctx.moveTo(0, p); ctx.lineTo(s*N, p); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, s*N); ctx.stroke();
   }
   // камни
   for (let r=0; r<N; r++) for (let c=0; c<N; c++) {
