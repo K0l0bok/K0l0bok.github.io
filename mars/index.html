@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>Марс — полёт над поверхностью</title>
+<title>Марс — рельеф на WebGL</title>
 <style>
   html, body {
     margin: 0; padding: 0;
@@ -32,57 +32,295 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hud"><span>MARS · FLYOVER</span><span id="dist">0 м</span></div>
+<div id="hud"><span>MARS · RELIEF</span><span id="dist">0 м</span></div>
+<script id="vs" type="x-shader/x-vertex">
+attribute vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+<script id="fs" type="x-shader/x-fragment">
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+uniform vec2  uRes;      // размер холста, px
+uniform float uCamZ;     // пройденный путь, м
+uniform float uCamX;     // боковое смещение камеры, м
+uniform float uCamY;     // высота камеры, м
+uniform float uHorizon;  // линия горизонта, доля высоты экрана
+uniform float uTanHalf;  // tan(половины вертикального угла)
+uniform float uTime;     // время, с (для лёгкого дрейфа пыли)
+uniform vec4  uCrat[16]; // x, z, r, d
+uniform int   uNC;
+
+const float FOCAL = 1.1; // как f = H * 1.1 в сеточной версии
+
+// ---------- шум ----------
+float hash2(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash2(i);
+  float b = hash2(i + vec2(1.0, 0.0));
+  float c = hash2(i + vec2(0.0, 1.0));
+  float d = hash2(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbm(vec2 p) {
+  return (vnoise(p) + 0.5 * vnoise(p * 2.0) + 0.25 * vnoise(p * 4.0)) / 1.75;
+}
+
+// ---------- высота рельефа (та же формула, что в сеточной игре) ----------
+float terrain(vec2 p) {
+  float h = (fbm(p * 0.02) - 0.5) * 10.0;
+  h += (fbm(p * 0.12 + vec2(50.0, 0.0)) - 0.5) * 1.2;
+  // расколы: тонкие линии там, где шум около 0.5
+  float n = fbm(p * 0.045 + vec2(200.0, 130.0));
+  float ridge = 1.0 - abs(n - 0.5) * 2.0;
+  if (ridge > 0.88) {
+    float k = (ridge - 0.88) / 0.12;
+    h -= k * k * 3.4;
+  }
+  // чаши кратеров с валом по краю
+  for (int i = 0; i < 16; i++) {
+    if (i >= uNC) break;
+    vec4 c = uCrat[i];
+    float d = length(p - c.xy);
+    if (d < c.z * 1.3) {
+      float t = d / c.z;
+      float rimW = 0.3;
+      float bowl = 0.0, rim = 0.0;
+      if (t < 1.0) {
+        float s = t * t * (3.0 - 2.0 * t);
+        bowl = c.w * (1.0 - s);
+        float rt = (t - (1.0 - rimW)) / rimW;
+        rt = max(rt, 0.0);
+        rim = c.w * 0.25 * rt * rt * (3.0 - 2.0 * rt);
+      } else {
+        float rt = min((t - 1.0) / rimW, 1.0);
+        float s = rt * rt * (3.0 - 2.0 * t * 0.0 - 2.0 * rt);
+        s = rt * rt * (3.0 - 2.0 * rt);
+        rim = c.w * 0.25 * (1.0 - s);
+      }
+      h += rim - bowl;
+    }
+  }
+  return h;
+}
+
+// ---------- мелкая деталь: камни, песок, слои ----------
+float pebble(vec2 p) {
+  vec2 cell = floor(p);
+  vec2 f = fract(p);
+  float h1 = hash2(cell);
+  if (h1 < 0.55) return 0.0; // не в каждой ячейке камень
+  vec2 c = vec2(hash2(cell + 17.1), hash2(cell + 31.7)) * 0.6 + 0.2;
+  float r = 0.10 + 0.16 * hash2(cell + 43.3);
+  float d = length(f - c) / r;
+  float dome = 1.0 - d * d;
+  return dome > 0.0 ? dome * dome * (0.05 + 0.09 * hash2(cell + 5.9)) : 0.0;
+}
+float heightDetail(vec2 p) {
+  float h = terrain(p);
+  // мелкие камни и бугорки песка
+  h += (vnoise(p * 2.3) - 0.5) * 0.10;
+  h += (vnoise(p * 7.0) - 0.5) * 0.045;
+  h += pebble(p * 1.7);
+  return h;
+}
+
+// ---------- трассировка луча по высоте ----------
+// ro — позиция камеры на плоскости (x, z), rd — направление луча целиком (x, y, z)
+// t — расстояние вдоль луча в метрах: на земле луч прошёл ro + rd.xz * t,
+// его высота поднялась на rd.y * t. Возвращает t или -1.
+float traceTerrain(vec2 ro, vec3 rd, float camY, float tMax) {
+  // адаптивный шаг: пока луч высоко над землёй, прыгаем на половину gap,
+  // у самой земли шаг становится мелким автоматически.
+  // Для поиска земли используем terrain (без камней) — камни только для цвета.
+  float t = 2.0;
+  float prevT = 2.0;
+  for (int i = 0; i < 256; i++) {
+    float h = terrain(ro + rd.xz * t);
+    float gap = camY + rd.y * t - h;
+    if (gap < 0.0) {
+      // бинарное сужение между prevT и t
+      float lo = prevT, hi = t;
+      for (int k = 0; k < 8; k++) {
+        float mid = 0.5 * (lo + hi);
+        float g = camY + rd.y * mid - terrain(ro + rd.xz * mid);
+        if (g < 0.0) hi = mid; else lo = mid;
+      }
+      return hi;
+    }
+    prevT = t;
+    // шаг = половина gap, но не больше 4 м и не меньше 0.05 м
+    float step = clamp(gap * 0.5, 0.05, 4.0);
+    t += step;
+    if (t > tMax) return -1.0;
+  }
+  return t;
+}
+
+void main() {
+  vec2 frag = gl_FragCoord.xy;
+  float aspect = uRes.x / uRes.y;
+  // экранные координаты в тех же единицах, что и H в сеточной версии
+  vec2 sc = vec2(frag.x, uRes.y - frag.y);
+  // dir.y > 0 выше горизонта: у луча ниже горизонта rd.y смотрит вниз
+  vec2 dir = vec2((sc.x - 0.5 * uRes.x) / uRes.y,
+                  (uHorizon * uRes.y - sc.y) / uRes.y);
+  vec3 rd = normalize(vec3(dir.x, dir.y, FOCAL));
+
+  vec2 ro = vec2(uCamX, uCamZ);
+  float camY = uCamY;
+
+  vec3 FOG = vec3(214.0, 148.0, 100.0) / 255.0;
+  vec3 LOW = vec3(72.0, 33.0, 20.0) / 255.0;
+  vec3 HIGH = vec3(205.0, 115.0, 62.0) / 255.0;
+  vec3 SUN = normalize(vec3(0.551, 0.702, 0.451));
+
+  float tMax = 200.0;
+  float tHit = traceTerrain(ro, rd, camY, tMax);
+
+  vec3 col;
+  if (tHit < 0.0) {
+    // ----- небо: один плавный градиент от тёмного к FOG у горизонта -----
+    float g = clamp(sc.y / uRes.y, 0.0, 1.0);
+    vec3 s0 = vec3(0x1a, 0x0b, 0x07) / 255.0;
+    float skyT = clamp(g / uHorizon, 0.0, 1.0);
+    col = mix(s0, FOG, skyT * skyT);
+    // солнце
+    vec2 sunPos = vec2(0.68 * uRes.x, uHorizon * uRes.y * 0.55);
+    float sd = length(sc - sunPos) / (uRes.y * 0.18);
+    vec3 glow = mix(vec3(1.0, 0.92, 0.82), vec3(1.0, 0.75, 0.55), clamp(sd * 8.0, 0.0, 1.0));
+    float a = (1.0 - smoothstep(0.0, 1.0, sd)) * 0.9;
+    col = mix(col, glow, a * 0.9);
+  } else {
+    // ----- земля -----
+    vec2 p = ro + rd.xz * tHit;
+    float h = heightDetail(p);
+    float e = 0.06 + tHit * 0.004; // наклон считаем по масштабу пикселя
+    float hx = heightDetail(p + vec2(e, 0.0)) - heightDetail(p - vec2(e, 0.0));
+    float hz = heightDetail(p + vec2(0.0, e)) - heightDetail(p - vec2(0.0, e));
+    vec3 n = normalize(vec3(-hx, 2.0 * e, -hz));
+    float nd = max(dot(n, SUN), 0.0);
+    float shade = 0.55 + 0.45 * nd;
+
+    // мягкие тени: короткий луч к солнцу, 12 шагов по terrain
+    float shadow = 1.0;
+    vec2 sp = p;
+    float sHeight = h + 0.05;
+    for (int i = 1; i <= 12; i++) {
+      float dist = float(i) * 0.6;
+      sp = p + SUN.xz * dist;
+      float terrainH = terrain(sp);
+      float diff = sHeight + SUN.y * dist - terrainH;
+      if (diff < 0.0) {
+        shadow = min(shadow, 1.0 - (0.35 * (1.0 - dist / 7.2)));
+        break;
+      }
+    }
+    shade *= shadow;
+
+    // цвет по высоте, как в colorFor
+    float tt = clamp((h + 4.0) / 9.0, 0.0, 1.0);
+    vec3 base = mix(LOW, HIGH, tt);
+
+    // пятна песка и оксида: крупные и мелкие
+    float patch = fbm(p * 0.06 + vec2(31.0, 7.0));
+    base *= 0.85 + 0.30 * patch;
+    float grain = vnoise(p * 3.1) * 0.6 + vnoise(p * 9.7) * 0.4;
+    base *= 0.92 + 0.16 * grain;
+    // мелкие тёмные камни видны вблизи
+    float stone = vnoise(p * 5.3 + 11.0);
+    base *= 1.0 - 0.25 * smoothstep(0.72, 0.9, stone) * (1.0 - smoothstep(6.0, 30.0, tHit));
+
+    // слои на обрывах: горизонтальные полосы по высоте
+    float steep = 1.0 - n.y;
+    float strata = 0.5 + 0.5 * sin(h * 9.0 + vnoise(p * 0.5) * 2.5);
+    base *= 1.0 - 0.18 * strata * smoothstep(0.15, 0.5, steep);
+
+    col = base * shade;
+
+    // пыль вдали: тот же закон, что fog у сетки
+    float fog = min(1.0, pow(tHit / 72.0, 1.4)) * 0.95;
+    col = mix(col, FOG, fog);
+  }
+
+  // лёгкая зернистость кадра, чтобы небо не был плоским
+  col += (hash2(frag + fract(uTime) * 61.0) - 0.5) * 0.012;
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
 <script>
 'use strict';
 
-// ---------- холст ----------
 const cv = document.getElementById('c');
-const ctx = cv.getContext('2d');
 const distEl = document.getElementById('dist');
 let W = 0, H = 0, DPR = 1;
 
 function resize() {
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  // половина плотности экрана: холст рисуется в 2 раза мельче, телефон не греется
+  DPR = Math.min(window.devicePixelRatio || 1, 2) * 0.5;
   W = window.innerWidth;
   H = window.innerHeight;
   cv.width = Math.round(W * DPR);
   cv.height = Math.round(H * DPR);
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
 }
 window.addEventListener('resize', resize);
 resize();
 
-// ---------- шум ----------
-function hash2(ix, iz) {
-  let n = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263)) | 0;
-  n = Math.imul(n ^ (n >>> 13), 1274126177);
-  n ^= n >>> 16;
-  return (n >>> 0) / 4294967296;
+// ---------- WebGL ----------
+const gl = cv.getContext('webgl', { antialias: false, preserveDrawingBuffer: true });
+if (!gl) {
+  document.body.innerHTML = '<p style="color:#fff;font-family:monospace">WebGL недоступен</p>';
 }
 
-function valueNoise(x, z) {
-  const ix = Math.floor(x), iz = Math.floor(z);
-  const fx = x - ix, fz = z - iz;
-  const u = fx * fx * (3 - 2 * fx);
-  const v = fz * fz * (3 - 2 * fz);
-  const a = hash2(ix, iz);
-  const b = hash2(ix + 1, iz);
-  const c = hash2(ix, iz + 1);
-  const d = hash2(ix + 1, iz + 1);
-  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s));
+  }
+  return s;
 }
 
-function fbm(x, z) {
-  return (valueNoise(x, z)
-        + 0.5  * valueNoise(x * 2, z * 2)
-        + 0.25 * valueNoise(x * 4, z * 4)) / 1.75;
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, document.getElementById('vs').textContent));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+  throw new Error(gl.getProgramInfoLog(prog));
 }
+gl.useProgram(prog);
 
-// ---------- кратеры ----------
+// один квад на весь экран
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(prog, 'aPos');
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+const uRes = gl.getUniformLocation(prog, 'uRes');
+const uCamZ = gl.getUniformLocation(prog, 'uCamZ');
+const uCamX = gl.getUniformLocation(prog, 'uCamX');
+const uCamY = gl.getUniformLocation(prog, 'uCamY');
+const uHorizon = gl.getUniformLocation(prog, 'uHorizon');
+const uTanHalf = gl.getUniformLocation(prog, 'uTanHalf');
+const uTime = gl.getUniformLocation(prog, 'uTime');
+const uCrat = gl.getUniformLocation(prog, 'uCrat');
+const uNC = gl.getUniformLocation(prog, 'uNC');
+
+// ---------- кратеры (как в игре) ----------
 const craters = [];
 let nextCraterZ = 20;
-
 function ensureCraters(upToZ) {
   while (nextCraterZ < upToZ) {
     const r = 4 + Math.random() * 7;
@@ -97,45 +335,52 @@ function ensureCraters(upToZ) {
   while (craters.length && craters[0].z < camZ - 15) craters.shift();
 }
 
-// ---------- высота рельефа ----------
+// ---------- высота рельефа на JS (нужна только для высоты камеры) ----------
+function hash2i(ix, iz) {
+  let n = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263)) | 0;
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  n ^= n >>> 16;
+  return (n >>> 0) / 4294967296;
+}
+function valueNoise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z);
+  const fx = x - ix, fz = z - iz;
+  const u = fx * fx * (3 - 2 * fx);
+  const v = fz * fz * (3 - 2 * fz);
+  const a = hash2i(ix, iz);
+  const b = hash2i(ix + 1, iz);
+  const c = hash2i(ix, iz + 1);
+  const d = hash2i(ix + 1, iz + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, z) {
+  return (valueNoise(x, z) + 0.5 * valueNoise(x * 2, z * 2) + 0.25 * valueNoise(x * 4, z * 4)) / 1.75;
+}
 function terrainHeight(wx, wz) {
-  // пологие холмы
   let h = (fbm(wx * 0.02, wz * 0.02) - 0.5) * 10;
-  // мелкая деталь
   h += (fbm(wx * 0.12 + 50, wz * 0.12) - 0.5) * 1.2;
-
-  // расколы: тонкие линии там, где шум около 0.5
   const n = fbm(wx * 0.045 + 200, wz * 0.045 + 130);
   const ridge = 1 - Math.abs(n - 0.5) * 2;
   if (ridge > 0.88) {
     const k = (ridge - 0.88) / 0.12;
     h -= k * k * 3.4;
   }
-
-  // чаши кратеров с валом по краю
   for (let i = 0; i < craters.length; i++) {
     const c = craters[i];
     const dx = wx - c.x, dz = wz - c.z;
     const d = Math.sqrt(dx * dx + dz * dz);
     if (d < c.r * 1.3) {
       const t = d / c.r;
-      // smoothstep для плавных переходов вала
       const rimW = 0.3;
-      // чаша: 0 на краю, максимум на дне, к краю плавно через smoothstep
-      let bowl;
+      let bowl, rim;
       if (t < 1) {
         const s = t * t * (3 - 2 * t);
         bowl = c.d * (1 - s);
-      } else {
-        bowl = 0;
-      }
-      // вал: 0 в начале, пик на краю кратера, 0 снаружи
-      let rim;
-      if (t < 1) {
         let rt = (t - (1 - rimW)) / rimW;
         if (rt < 0) rt = 0;
         rim = c.d * 0.25 * rt * rt * (3 - 2 * rt);
       } else {
+        bowl = 0;
         let rt = (t - 1) / rimW;
         if (rt > 1) rt = 1;
         const s = rt * rt * (3 - 2 * rt);
@@ -147,159 +392,76 @@ function terrainHeight(wx, wz) {
   return h;
 }
 
-// ---------- камера и сетка ----------
-const ROWS = 60;          // глубина в строках
-const COLS = 56;          // ширина в столбцах
-const SPACING = 1.2;      // шаг сетки, м
-const SPEED = 6;          // м/с
+// ---------- полёт ----------
+const SPEED = 6;
+const HORIZON = 0.40;
+const FOCAL = 1.1;
 
 let camZ = 0;
 let t = 0;
 let last = 0;
-
-const rows = [];
-for (let i = 0; i <= ROWS; i++) {
-  rows.push({ sx: new Float32Array(COLS + 1), sy: new Float32Array(COLS + 1), h: new Float32Array(COLS + 1), dz: 0 });
-}
-
-const FOG = [214, 148, 100];
-const LOW = [72, 33, 20];
-const HIGH = [205, 115, 62];
-
-// направление на солнце (из экрана: справа и издалека)
-const SUN = { x: 0.551, y: 0.702, z: 0.451 };
-
-// яркость квада по знакам наклонов: знак dhdx важен —
-// левый и правый склон трещины должны освещаться по-разному
-function shadeFor(dhdx, dhdz) {
-  const inv = 1 / Math.sqrt(dhdx * dhdx + dhdz * dhdz + 1);
-  const nx = -dhdx * inv, ny = inv, nz = -dhdz * inv;
-  let nd = nx * SUN.x + ny * SUN.y + nz * SUN.z;
-  if (nd < 0) nd = 0;
-  return 0.55 + 0.45 * nd;
-}
-
-function colorFor(h, fog, shade) {
-  let tt = (h + 4) / 9;
-  if (tt < 0) tt = 0; else if (tt > 1) tt = 1;
-  let r = LOW[0] + (HIGH[0] - LOW[0]) * tt;
-  let g = LOW[1] + (HIGH[1] - LOW[1]) * tt;
-  let b = LOW[2] + (HIGH[2] - LOW[2]) * tt;
-  // свет и тень на склоне: по ним глаз и узнаёт трещину и яму
-  r *= shade; g *= shade; b *= shade;
-  r += (FOG[0] - r) * fog;
-  g += (FOG[1] - g) * fog;
-  b += (FOG[2] - b) * fog;
-  return 'rgb(' + (r | 0) + ',' + (g | 0) + ',' + (b | 0) + ')';
-}
+const cratData = new Float32Array(16 * 4);
 
 function frame(now) {
   if (!last) last = now;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
+  const fps = dt > 0 ? 1 / dt : 0;
   t += dt * SPEED;
   camZ = t;
 
-  ensureCraters(camZ + ROWS * SPACING + 20);
+  ensureCraters(camZ + 160);
 
   const camX = Math.sin(t * 0.07) * 2.5;
-  // полёт на высоте: дно впадин видно целиком, трещины тянутся вдаль
   let groundY = terrainHeight(camX, camZ);
   for (let k = 1; k <= 4; k++) {
     const hAhead = terrainHeight(camX, camZ + k * 2.5);
     if (hAhead > groundY) groundY = hAhead;
   }
-  let camY = groundY + 14 + Math.sin(t * 0.9) * 0.06;
-  window.__camY = camY;
+  const camY = groundY + 14 + Math.sin(t * 0.9) * 0.06;
 
-  const f = H * 1.1;
-  const horizonY = H * 0.40;
-  const baseRow = Math.floor(camZ / SPACING);
-  const viewDepth = ROWS * SPACING;
-
-  // заполняем строки сетки
-  for (let i = 0; i <= ROWS; i++) {
-    const row = rows[i];
-    const wz = (baseRow + i) * SPACING;
-    const dz = wz - camZ;
-    row.dz = dz;
-    if (dz < 0.25) { row.dz = 0.25; }
-    for (let j = 0; j <= COLS; j++) {
-      const wx = camX - (COLS * SPACING) / 2 + j * SPACING;
-      const h = terrainHeight(wx, wz);
-      row.h[j] = h;
-      row.sx[j] = W / 2 + (wx - camX) * f / row.dz;
-      row.sy[j] = horizonY + (camY - h) * f / row.dz;
-    }
+  // кратеры в uniform-массив
+  const nc = Math.min(craters.length, 16);
+  for (let i = 0; i < nc; i++) {
+    const c = craters[i];
+    cratData[i * 4] = c.x;
+    cratData[i * 4 + 1] = c.z;
+    cratData[i * 4 + 2] = c.r;
+    cratData[i * 4 + 3] = c.d;
   }
 
-  // небо: градиент до дальнего ряда сетки
-  const farRow = rows[ROWS];
-  const skyBottom = farRow.sy[0];
-  const sky = ctx.createLinearGradient(0, 0, 0, skyBottom);
-  sky.addColorStop(0, '#2b130b');
-  sky.addColorStop(0.6, '#8a4526');
-  sky.addColorStop(1, '#d6946a');
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, W, skyBottom + 1);
-  // солнце
-  const sunX = W * 0.68, sunY = horizonY * 0.55;
-  const sun = ctx.createRadialGradient(sunX, sunY, 2, sunX, sunY, H * 0.18);
-  sun.addColorStop(0, 'rgba(255,235,210,0.95)');
-  sun.addColorStop(0.12, 'rgba(255,210,170,0.55)');
-  sun.addColorStop(1, 'rgba(255,190,140,0)');
-  ctx.fillStyle = sun;
-  ctx.fillRect(0, 0, W, horizonY + 1);
-  // земля под горизонтом (заполнитель, пока дорисуются ряды):
-  // от дальнего ряда сетки до нижнего края
-  ctx.fillStyle = 'rgb(' + FOG.join(',') + ')';
-  ctx.fillRect(0, skyBottom, W, H - skyBottom);
-  // полоса под нижним рядом сетки — цветом ближней земли,
-  // иначе между последним рядом и краем экрана виден фог
-  ctx.fillStyle = colorFor(rows[0].h[COLS >> 1], 0, 0);
-  ctx.fillRect(0, rows[0].sy[0], W, H - rows[0].sy[0]);
-
-  // рисуем от дальнего ряда к ближнему
-  ctx.lineWidth = 1;
-  for (let i = ROWS - 1; i >= 1; i--) {
-    const far = rows[i + 1];
-    const near = rows[i];
-    const fog = Math.min(1, Math.pow(near.dz / viewDepth, 1.4)) * 0.95;
-    for (let j = 0; j < COLS; j++) {
-      const hAvg = (near.h[j] + near.h[j + 1] + far.h[j] + far.h[j + 1]) / 4;
-      // наклон вдоль X — разность соседей по x (знак сохраняет:
-      // склон поднимается вправо -> dhdx > 0, влево -> dhdx < 0)
-      const dhdx = ((near.h[j + 1] + far.h[j + 1]) - (near.h[j] + far.h[j])) / (2 * SPACING);
-      const dhdz = (near.h[j] - far.h[j]) / SPACING;
-      const shade = shadeFor(dhdx, dhdz);
-      const col = colorFor(hAvg, fog, shade);
-      ctx.fillStyle = col;
-      ctx.strokeStyle = col;
-      ctx.beginPath();
-      ctx.moveTo(near.sx[j], near.sy[j]);
-      ctx.lineTo(near.sx[j + 1], near.sy[j + 1]);
-      ctx.lineTo(far.sx[j + 1], far.sy[j + 1]);
-      ctx.lineTo(far.sx[j], far.sy[j]);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    }
-  }
+  gl.viewport(0, 0, cv.width, cv.height);
+  gl.uniform2f(uRes, cv.width, cv.height);
+  gl.uniform1f(uCamZ, camZ);
+  gl.uniform1f(uCamX, camX);
+  gl.uniform1f(uCamY, camY);
+  gl.uniform1f(uHorizon, HORIZON);
+  gl.uniform1f(uTanHalf, 0.5 / FOCAL);
+  gl.uniform1f(uTime, now / 1000);
+  gl.uniform4fv(uCrat, cratData);
+  gl.uniform1i(uNC, nc);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
 
   distEl.textContent = Math.round(camZ) + ' м';
+  window.__mars.camY = camY;
+  window.__mars.camX = camX;
+  window.__mars.camZv = camZ;
+  window.__mars.fps = fps;
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
 
 // отладочный доступ для теста
 window.__mars = {
+  gl: gl,
+  cv: cv,
   terrainHeight: terrainHeight,
   craters: craters,
-  colorFor: colorFor,
-  shadeFor: shadeFor,
-  get camZ() { return camZ; },
-  get rows() { return rows; }
+  camY: 0,
+  camX: 0,
+  camZv: 0,
+  fps: 0
 };
+requestAnimationFrame(frame);
 </script>
 </body>
 </html>
