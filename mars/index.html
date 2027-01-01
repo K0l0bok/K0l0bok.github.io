@@ -207,9 +207,9 @@ void main() {
   vec2 ro = vec2(uCamX, uCamZ);
   float camY = uCamY;
 
-  vec3 FOG = vec3(214.0, 148.0, 100.0) / 255.0;
-  vec3 LOW = vec3(72.0, 33.0, 20.0) / 255.0;
-  vec3 HIGH = vec3(205.0, 115.0, 62.0) / 255.0;
+  vec3 FOG = vec3(255.0, 140.0, 50.0) / 255.0;
+  vec3 LOW = vec3(148.0, 74.0, 38.0) / 255.0;
+  vec3 HIGH = vec3(214.0, 138.0, 78.0) / 255.0;
   vec3 SUN = normalize(vec3(0.62, 0.42, 0.50));
 
   float tMax = 200.0;
@@ -219,17 +219,23 @@ void main() {
   if (tHit < 0.0) {
     // ----- небо: один плавный градиент от тёмного к FOG у горизонта -----
     float g = clamp(sc.y / uRes.y, 0.0, 1.0);
-    vec3 s0 = vec3(0x1a, 0x0b, 0x07) / 255.0;
+    vec3 s0 = vec3(0x8b, 0x0a, 0x1a) / 255.0;
     float skyT = clamp(g / uHorizon, 0.0, 1.0);
     col = mix(s0, FOG, skyT * skyT);
     // солнце: угол от курса, при повороте камеры уезжает вбок
     float sa = 0.084 - uYaw;
     if (cos(sa) >= 0.1) {
       vec2 sunPos = vec2(0.5 * uRes.x + tan(sa) * FOCAL * uRes.y, uHorizon * uRes.y * 0.55);
-      float sd = length(sc - sunPos) / (uRes.y * 0.18);
-      vec3 glow = mix(vec3(1.0, 0.92, 0.82), vec3(1.0, 0.75, 0.55), clamp(sd * 8.0, 0.0, 1.0));
-      float a = (1.0 - smoothstep(0.0, 1.0, sd)) * 0.9;
-      col = mix(col, glow, a * 0.9);
+      float sd = length(sc - sunPos) / uRes.y;
+      // диск: почти белый, край чёткий
+      float disk = 1.0 - smoothstep(0.012, 0.014, sd);
+      // узкий светлый ореол вокруг диска
+      float halo = 1.0 - smoothstep(0.014, 0.034, sd);
+      // слабое широкое зарево
+      float glow = exp(-sd * 7.0) * 0.30;
+      col = mix(col, vec3(1.0, 0.80, 0.60), glow);
+      col = mix(col, vec3(1.0, 0.92, 0.78), halo * 0.55);
+      col = mix(col, vec3(1.0, 0.98, 0.93), disk);
     }
   } else {
     // ----- земля -----
@@ -250,9 +256,19 @@ void main() {
       sp = p + SUN.xz * dist;
       float terrainH = terrain(sp);
       float diff = sHeight + SUN.y * dist - terrainH;
-      shadow = min(shadow, clamp(0.5 + diff * 3.0 / dist, 0.0, 1.0));
+      shadow = min(shadow, clamp(0.5 + diff * 6.0 / dist, 0.0, 1.0));
     }
-    float shade = 0.28 + 1.0 * nd * shadow;
+    // солнце ярче и чуть жёлтое, в тень добавляется тёплый красноватый свет неба
+    vec3 sunCol = vec3(1.20, 1.06, 0.80);
+    vec3 skyBounce = vec3(0.85, 0.32, 0.22);
+    // свет неба в тени зависит от нормали: площадки, смотрящие вверх
+    // и в сторону солнца, светлее; отвесные и отвёрнутые темнее,
+    // но не чёрные — снизу остаётся保底 0.16
+    float skyUp = 0.5 + 0.5 * n.y;          // 1 вверх, 0 вниз
+    float skySun = max(dot(n, SUN), 0.0);   // смотрит в сторону солнца
+    vec3 skyAmb = mix(vec3(0.16), vec3(0.34), skyUp) + 0.10 * skySun;
+    vec3 shade = skyAmb + 1.15 * nd * shadow * sunCol
+             + (1.0 - shadow) * skyBounce * (0.20 + 0.30 * skyUp);
 
     // цвет по высоте, как в colorFor
     float tt = clamp((h + 4.0) / 9.0, 0.0, 1.0);
