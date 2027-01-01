@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Марс — рельеф на WebGL</title>
+<script src="gates.js"></script>
 <style>
   html, body {
     margin: 0; padding: 0;
@@ -13,6 +14,12 @@
     touch-action: none;
   }
   canvas { display: block; width: 100vw; height: 100vh; }
+  #over {
+    position: fixed;
+    left: 0;
+    top: 0;
+    pointer-events: none;
+  }
   #hud {
     position: fixed;
     top: env(safe-area-inset-top, 0px);
@@ -40,14 +47,60 @@
     color: rgba(255, 220, 190, 0.9);
     background: rgba(60, 25, 12, 0.7);
     border: 1px solid rgba(255, 220, 190, 0.4);
-    border-radius: 8px;
+}
+
+  #mapChoice {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 22px;
+    background: rgba(26, 13, 8, 0.55);
+    font-family: monospace;
+  }
+  #mapChoice h1 {
+    margin: 0;
+    font-size: 22px;
+    letter-spacing: 4px;
+    color: rgba(255, 220, 190, 0.9);
+    text-shadow: 0 1px 4px rgba(0,0,0,0.7);
+  }
+  #mapChoice button {
+    width: 220px;
+    padding: 18px 0;
+    font-family: monospace;
+    font-size: 18px;
+    letter-spacing: 2px;
+    color: rgba(255, 220, 190, 0.95);
+    background: rgba(60, 25, 12, 0.75);
+    border: 1px solid rgba(255, 220, 190, 0.45);
+    border-radius: 10px;
+  }
+  #mapChoice button:disabled {
+    color: rgba(255, 220, 190, 0.4);
+    border-color: rgba(255, 220, 190, 0.2);
+  }
+  #mapChoice .soon {
+    display: block;
+    margin-top: 6px;
+    font-size: 12px;
+    letter-spacing: 3px;
   }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hud"><span>MARS · RELIEF</span><span id="dist">0 м</span></div>
-<button id="tilt">Управлять наклоном</button>
+<canvas id="over"></canvas>
+<div id="hud"><span>MARS · RELIEF</span><span id="dist" style="font-size: 32px">0 м</span></div>
+<div id="mapChoice">
+  <h1>Куда полететь</h1>
+  <button id="mars">Марс</button>
+  <button id="utopia" disabled>Утопия<span class="soon">скоро</span></button>
+</div>
+<button id="tilt" style="display:none">Управлять наклоном</button>
 <script id="vs" type="x-shader/x-vertex">
 attribute vec2 aPos;
 void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
@@ -534,15 +587,17 @@ function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
   const fps = dt > 0 ? 1 / dt : 0;
-  t += dt * SPEED;
-  // наклон устройства задаёт курс: руль с инерцией
-  if (tiltActive) {
-    let want = Math.sign(tiltDeg) * Math.min(1, Math.max(0, Math.abs(tiltDeg) - 3) / 25);
-    steer += (want - steer) * Math.min(1, dt * 4);
-    yaw += steer * 0.6 * dt;
+  if (mapChosen) {
+    t += dt * SPEED;
+    // наклон устройства задаёт курс: руль с инерцией
+    if (tiltActive) {
+      let want = Math.sign(tiltDeg) * Math.min(1, Math.max(0, Math.abs(tiltDeg) - 3) / 25);
+      steer += (want - steer) * Math.min(1, dt * 4);
+      yaw += steer * 0.6 * dt;
+    }
+    camX += Math.sin(yaw) * SPEED * dt;
+    camZ += Math.cos(yaw) * SPEED * dt;
   }
-  camX += Math.sin(yaw) * SPEED * dt;
-  camZ += Math.cos(yaw) * SPEED * dt;
 
   ensureCraters();
 
@@ -580,11 +635,49 @@ function frame(now) {
   gl.uniform1i(uNC, nc);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-  distEl.textContent = Math.round(t) + ' м';
+  distEl.textContent = Gates.passed;
   window.__mars.camY = camY;
   window.__mars.camX = camX;
   window.__mars.camZv = camZ;
   window.__mars.fps = fps;
+
+  // --- ворота поверх холста ---
+  const over = document.getElementById('over');
+  const ctx = over.getContext('2d');
+  if (over.width !== cv.width || over.height !== cv.height) {
+    over.width = cv.width;
+    over.height = cv.height;
+  }
+  ctx.clearRect(0, 0, over.width, over.height);
+  if (mapChosen) {
+    const cam = {
+      x: camX,
+      y: camY,
+      z: camZ,
+      yaw: yaw,
+      HORIZON: HORIZON,
+      FOCAL: FOCAL,
+      ground: terrainHeight
+    };
+    Gates.update(cam);
+    Gates.draw(ctx, over.width, over.height, cam);
+
+    // прицел на линии горизонта
+    const cx = over.width / 2;
+    const cy = HORIZON * over.height;
+    ctx.strokeStyle = 'rgba(255, 220, 190, 0.8)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 26, cy);
+    ctx.lineTo(cx - 18, cy);
+    ctx.moveTo(cx + 18, cy);
+    ctx.lineTo(cx + 26, cy);
+    ctx.stroke();
+  }
+
   requestAnimationFrame(frame);
 }
 
@@ -648,7 +741,7 @@ function startTilt() {
   }, 2000);
 }
 
-tiltBtn.addEventListener('click', () => {
+function askTilt() {
   if (typeof DeviceOrientationEvent !== 'undefined' &&
       typeof DeviceOrientationEvent.requestPermission === 'function') {
     DeviceOrientationEvent.requestPermission().then(res => {
@@ -660,6 +753,17 @@ tiltBtn.addEventListener('click', () => {
   } else {
     startTilt();
   }
+}
+tiltBtn.addEventListener('click', askTilt);
+
+// ---------- выбор карты ----------
+// пока карта не выбрана, камера стоит на месте; «Марс» снимает экран и включает наклон
+let mapChosen = false;
+const mapChoice = document.getElementById('mapChoice');
+document.getElementById('mars').addEventListener('click', () => {
+  mapChosen = true;
+  mapChoice.style.display = 'none';
+  askTilt();
 });
 requestAnimationFrame(frame);
 </script>
