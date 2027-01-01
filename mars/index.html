@@ -108,6 +108,7 @@ float terrain(vec2 p) {
   float h = (fbm(q * 0.022) - 0.5) * 13.0;
   // каньоны: плоское дно глубиной 6, крутые стенки, только в отдельных областях
   float n = vnoise(q * 0.028 + 71.0) * 0.72 + vnoise(q * 0.075 + 9.0) * 0.28;
+  n += (vnoise(q * 0.35 + 53.0) - 0.5) * 0.05;
   float region = smoothstep(0.45, 0.62, vnoise(p * 0.013 + 31.0));
   float cd = abs(n - 0.5);
   float canyon = (1.0 - smoothstep(0.012, 0.012 + 0.055, cd)) * region;
@@ -222,6 +223,29 @@ void main() {
     vec3 s0 = vec3(0x8b, 0x0a, 0x1a) / 255.0;
     float skyT = clamp(g / uHorizon, 0.0, 1.0);
     col = mix(s0, FOG, skyT * skyT);
+
+    // ----- далёкие горы над горизонтом -----
+    // угол в кадре: atan(dir.x, FOCAL) непрерывен (dir.z = FOCAL > 0 всегда),
+    // поэтому шва на ±π нет; uYaw уводит горы вбок вместе с солнцем.
+    // По кругу угол берём через cos/sin, чтобы шум был непрерывен на 360°.
+    float ang = atan(dir.x, FOCAL) + uYaw;
+    // высота гребна ряда: сумма двух шумов по углу, изломанные вершины
+    // (абсолютный шум даёт острые гребни). scale — число гор по кругу.
+    float horizonY = uHorizon * uRes.y;
+    // рисуем от дальнего ряда к ближнему, чтобы ближний перекрывал дальний
+    for (int i = 0; i < 3; i++) {
+      float r = 2.0 - float(i);                    // i=0 — дальний, i=2 — ближний
+      vec2 q = vec2(cos(ang), sin(ang)) * (16.0 + r * 6.0) + r * 13.0;
+      float ridge = fbm(q);
+      float foot = 0.005 + 0.02 * r;
+      float top = horizonY - (foot + (0.10 + 0.02 * r) * (ridge - 0.35)) * uRes.y;
+      // силуэт: чуть мягкая кромка, чтобы не было ступенек
+      float m = smoothstep(top - 1.5, top + 1.5, sc.y);
+      vec3 rock = mix(FOG, vec3(0.45, 0.16, 0.09), 0.65 - 0.17 * r);
+      // к подножию ряд плавно тает в FOG
+      rock = mix(rock, FOG, smoothstep(horizonY - foot * uRes.y, horizonY + 0.03 * uRes.y, sc.y));
+      col = mix(col, rock, m);
+    }
     // солнце: угол от курса, при повороте камеры уезжает вбок
     float sa = 0.084 - uYaw;
     if (cos(sa) >= 0.1) {
@@ -245,6 +269,25 @@ void main() {
     float hx = heightDetail(p + vec2(e, 0.0)) - heightDetail(p - vec2(e, 0.0));
     float hz = heightDetail(p + vec2(0.0, e)) - heightDetail(p - vec2(0.0, e));
     vec3 n = normalize(vec3(-hx, 2.0 * e, -hz));
+
+    // ----- сколы, трещины и слоистые уступы на крутых местах -----
+    // крутизна берётся один раз из готовой нормали n
+    float steep0 = 1.0 - n.y;
+    float steepM = smoothstep(0.12, 0.55, steep0);
+    // шум по двум координатам: вдоль стены и высота h — иначе узор растянется вниз полосами
+    // вдоль стены берём ровную мировую координату: n.xz дрожит от мелких камней,
+    // и dot(p, n.xz) даёт завитки, как отпечаток пальца
+    vec2 wallDir = normalize(n.xz + vec2(0.0001));
+    float along = (abs(n.x) > abs(n.z)) ? p.y : p.x;
+    float chip  = vnoise(vec2(along * 1.7, h * 2.3));
+    float crack = vnoise(vec2(along * 0.22, h * 0.55));
+    float ledge = vnoise(vec2(along * 0.9, h * 4.5));
+    // трещина: узкая линия там, где шум около 0.5
+    float crackLine = 1.0 - smoothstep(0.0, 0.035, abs(crack - 0.5));
+    // наклоняем нормаль n шумом на крутых местах
+    vec3 t1 = normalize(vec3(-wallDir.y, 0.0, wallDir.x)); // вдоль стены по горизонтали
+    vec3 t2 = normalize(cross(n, t1));                      // по склону вверх
+    n = normalize(n + steepM * (t1 * (chip - 0.5) * 0.9 + t2 * (ledge - 0.5) * 0.6));
     float nd = max(dot(n, SUN), 0.0);
 
     // мягкие тени: короткий луч к солнцу, 12 шагов по terrain
@@ -265,8 +308,7 @@ void main() {
     // и в сторону солнца, светлее; отвесные и отвёрнутые темнее,
     // но не чёрные — снизу остаётся保底 0.16
     float skyUp = 0.5 + 0.5 * n.y;          // 1 вверх, 0 вниз
-    float skySun = max(dot(n, SUN), 0.0);   // смотрит в сторону солнца
-    vec3 skyAmb = mix(vec3(0.16), vec3(0.34), skyUp) + 0.10 * skySun;
+    vec3 skyAmb = mix(vec3(0.16), vec3(0.34), skyUp) + 0.10 * nd;
     vec3 shade = skyAmb + 1.15 * nd * shadow * sunCol
              + (1.0 - shadow) * skyBounce * (0.20 + 0.30 * skyUp);
 
@@ -279,9 +321,15 @@ void main() {
     base *= 0.85 + 0.30 * patch;
 
     // слои на обрывах: неровные породы, темнеют на крутых местах
-    float steep = 1.0 - n.y;
     float strata = vnoise(vec2(h * 2.2, dot(p, vec2(0.02, 0.013))));
-    base *= 1.0 - 0.18 * strata * smoothstep(0.15, 0.5, steep);
+    base *= 1.0 - 0.18 * strata * smoothstep(0.15, 0.5, steep0);
+    // трещины затемняют base на крутых местах
+    base *= 1.0 - steepM * 0.35 * crackLine;
+    // горизонтальные слои породы: чередование светлых и тёмных полос по ledge,
+    // crack чуть изгибает слои вдоль стены; новых шумов не нужно
+    float strataY = ledge + (crack - 0.5) * 0.35;
+    float layer = 0.5 + 0.5 * sin(strataY * 14.0);
+    base *= mix(1.0, mix(0.86, 1.08, layer), steepM);
 
     col = base * shade;
 
@@ -436,7 +484,8 @@ function terrainHeight(wx, wz) {
   const qz = wz + (valueNoise(wx * 0.035 + 37.0, wz * 0.035 + 11.0) - 0.5) * 22.0;
   let h = (fbm(qx * 0.022, qz * 0.022) - 0.5) * 13.0;
   // каньоны: плоское дно глубиной 6, крутые стенки, только в отдельных областях
-  const n = valueNoise(qx * 0.028 + 71.0, qz * 0.028 + 71.0) * 0.72 + valueNoise(qx * 0.075 + 9.0, qz * 0.075 + 9.0) * 0.28;
+  let n = valueNoise(qx * 0.028 + 71.0, qz * 0.028 + 71.0) * 0.72 + valueNoise(qx * 0.075 + 9.0, qz * 0.075 + 9.0) * 0.28;
+  n += (valueNoise(qx * 0.35 + 53.0, qz * 0.35 + 53.0) - 0.5) * 0.05;
   const region = smoothstep(0.45, 0.62, valueNoise(wx * 0.013 + 31.0, wz * 0.013 + 31.0));
   const cd = Math.abs(n - 0.5);
   const canyon = (1.0 - smoothstep(0.012, 0.012 + 0.055, cd)) * region;
