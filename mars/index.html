@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Марс — рельеф на WebGL</title>
 <script src="gates.js"></script>
+<script src="utopia.js"></script>
+<script src="palms.js"></script>
 <style>
   html, body {
     margin: 0; padding: 0;
@@ -93,12 +95,13 @@
 </head>
 <body>
 <canvas id="c"></canvas>
+<canvas id="utopiaCanvas" style="position:fixed;left:0;top:0;width:100%;height:100%;display:none"></canvas>
 <canvas id="over"></canvas>
 <div id="hud"><span>MARS · RELIEF</span><span id="dist" style="font-size: 32px">0 м</span></div>
 <div id="mapChoice">
   <h1>Куда полететь</h1>
   <button id="mars">Марс</button>
-  <button id="utopia" disabled>Утопия<span class="soon">скоро</span></button>
+  <button id="utopia">Утопия</button>
 </div>
 <button id="tilt" style="display:none">Управлять наклоном</button>
 <script id="vs" type="x-shader/x-vertex">
@@ -582,6 +585,10 @@ let t = 0;
 let last = 0;
 const cratData = new Float32Array(16 * 4);
 
+let map = 'mars';
+let utopiaCtx = null;
+function groundAt(x, z) { return map === 'utopia' ? Utopia.ground(x, z) : terrainHeight(x, z); }
+
 function frame(now) {
   if (!last) last = now;
   const dt = Math.min((now - last) / 1000, 0.1);
@@ -607,7 +614,7 @@ function frame(now) {
     const z = camZ + Math.cos(yaw) * k;
     const x = camX + Math.sin(yaw) * k;
     const w = 1 + Math.cos(Math.PI * k / 9);
-    sum += terrainHeight(x, z) * w;
+    sum += groundAt(x, z) * w;
     wsum += w;
   }
   const camY = sum / wsum + 5;
@@ -633,7 +640,7 @@ function frame(now) {
   gl.uniform1f(uTime, now / 1000);
   gl.uniform4fv(uCrat, cratData);
   gl.uniform1i(uNC, nc);
-  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  if (map !== 'utopia') gl.drawArrays(gl.TRIANGLES, 0, 3);
 
   distEl.textContent = Gates.passed;
   window.__mars.camY = camY;
@@ -657,9 +664,10 @@ function frame(now) {
       yaw: yaw,
       HORIZON: HORIZON,
       FOCAL: FOCAL,
-      ground: terrainHeight
+      ground: groundAt
     };
     Gates.update(cam);
+    if (map === 'utopia') { Utopia.draw(utopiaCtx, cam, now / 1000); Palms.draw(ctx, over.width, over.height, cam); }
     Gates.draw(ctx, over.width, over.height, cam);
 
     // прицел на линии горизонта
@@ -763,6 +771,18 @@ const mapChoice = document.getElementById('mapChoice');
 document.getElementById('mars').addEventListener('click', () => {
   mapChosen = true;
   mapChoice.style.display = 'none';
+  askTilt();
+});
+document.getElementById('utopia').addEventListener('click', () => {
+  mapChosen = true;
+  mapChoice.style.display = 'none';
+  map = 'utopia';
+  const utopiaCanvas = document.getElementById('utopiaCanvas');
+  utopiaCanvas.style.display = 'block';
+  utopiaCanvas.width = cv.width;
+  utopiaCanvas.height = cv.height;
+  utopiaCtx = Utopia.init(utopiaCanvas);
+  document.querySelector('#hud span').textContent = 'UTOPIA';
   askTilt();
 });
 requestAnimationFrame(frame);
